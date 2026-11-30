@@ -35,12 +35,126 @@ export default {
           created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
       `).run();
+
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS admin_credentials (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          salt TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          iterations INTEGER NOT NULL DEFAULT 210000,
+          updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+      `).run();
     }
 
-    function isAdmin() {
-      const token = request.headers.get("Authorization");
-      return !!env.ADMIN_PASSWORD &&
-        token === `Bearer ${env.ADMIN_PASSWORD}`;
+    function toBase64(bytes) {
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary);
+    }
+
+    function fromBase64(value) {
+      const binary = atob(value);
+      return Uint8Array.from(binary, char => char.charCodeAt(0));
+    }
+
+    async function hashPassword(password, saltBase64, iterations = 210000) {
+      const salt = saltBase64
+        ? fromBase64(saltBase64)
+        : crypto.getRandomValues(new Uint8Array(16));
+
+      const key = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(password),
+        "PBKDF2",
+        false,
+        ["deriveBits"]
+      );
+
+      const bits = await crypto.subtle.deriveBits(
+        {
+          name: "PBKDF2",
+          salt,
+          iterations,
+          hash: "SHA-256"
+        },
+        key,
+        256
+      );
+
+      return {
+        salt: toBase64(salt),
+        hash: toBase64(new Uint8Array(bits)),
+        iterations
+      };
+    }
+
+    function constantTimeEqual(a, b) {
+      if (typeof a !== "string" || typeof b !== "string") return false;
+      if (a.length !== b.length) return false;
+
+      let result = 0;
+      for (let i = 0; i < a.length; i++) {
+        result |= a.charCodeAt(i) ^ b.charCodeAt(i);
+      }
+      return result === 0;
+    }
+
+    async function verifyPassword(password) {
+      if (typeof password !== "string" || !password) return false;
+
+      const saved = await env.DB.prepare(`
+        SELECT salt, password_hash, iterations
+        FROM admin_credentials
+        WHERE id = 1
+      `).first();
+
+      if (!saved) {
+        return !!env.ADMIN_PASSWORD &&
+          constantTimeEqual(password, env.ADMIN_PASSWORD);
+      }
+
+      const result = await hashPassword(
+        password,
+        saved.salt,
+        saved.iterations
+      );
+
+      return constantTimeEqual(result.hash, saved.password_hash);
+    }
+
+    async function savePassword(password) {
+      const result = await hashPassword(password);
+
+      await env.DB.prepare(`
+        INSERT INTO admin_credentials
+          (id, salt, password_hash, iterations, updated_at)
+        VALUES (1, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(id) DO UPDATE SET
+          salt = excluded.salt,
+          password_hash = excluded.password_hash,
+          iterations = excluded.iterations,
+          updated_at = CURRENT_TIMESTAMP
+      `).bind(
+        result.salt,
+        result.hash,
+        result.iterations
+      ).run();
+    }
+
+    function getToken() {
+      const header = request.headers.get("Authorization") || "";
+      return header.startsWith("Bearer ") ? header.slice(7) : "";
+    }
+
+    async function isAdmin() {
+      return await verifyPassword(getToken());
+    }
+
+    function validNewPassword(password) {
+      return typeof password === "string" &&
+        password.length >= 8 &&
+        password.length <= 128;
     }
 
     try {
@@ -72,6 +186,38 @@ export default {
             success: true,
             database: "Connected",
             result
+          });
+        }
+
+        // استرجاع كلمة السر باستعمال مفتاح الاسترجاع السري
+        if (path === "/api/admin/recover-password" && method === "POST") {
+          const recoveryKey = request.headers.get("X-Recovery-Key") || "";
+
+          if (
+            !env.ADMIN_RECOVERY_KEY ||
+            !constantTimeEqual(recoveryKey, env.ADMIN_RECOVERY_KEY)
+          ) {
+            return json({
+              success: false,
+              message: "مفتاح الاسترجاع غير صحيح"
+            }, 401);
+          }
+
+          const data = await request.json();
+          const newPassword = data.new_password;
+
+          if (!validNewPassword(newPassword)) {
+            return json({
+              success: false,
+              message: "كلمة السر الجديدة يجب أن تكون بين 8 و128 حرفاً"
+            }, 400);
+          }
+
+          await savePassword(newPassword);
+
+          return json({
+            success: true,
+            message: "تم تغيير كلمة السر بنجاح. يمكنك الدخول بها الآن."
           });
         }
 
@@ -193,14 +339,50 @@ export default {
           }, 201);
         }
 
-        // حماية مسارات الإدارة
+        // حماية جميع مسارات الإدارة باستثناء الاسترجاع
         if (path.startsWith("/api/admin/")) {
-          if (!isAdmin()) {
+          if (!(await isAdmin())) {
             return json({
               success: false,
               message: "Unauthorized"
             }, 401);
           }
+        }
+
+        // تغيير كلمة السر من داخل لوحة الإدارة
+        if (path === "/api/admin/change-password" && method === "POST") {
+          const data = await request.json();
+          const currentPassword = String(data.current_password || "");
+          const newPassword = data.new_password;
+
+          if (!await verifyPassword(currentPassword) ||
+              !constantTimeEqual(currentPassword, getToken())) {
+            return json({
+              success: false,
+              message: "كلمة السر الحالية غير صحيحة"
+            }, 401);
+          }
+
+          if (!validNewPassword(newPassword)) {
+            return json({
+              success: false,
+              message: "كلمة السر الجديدة يجب أن تكون بين 8 و128 حرفاً"
+            }, 400);
+          }
+
+          if (constantTimeEqual(currentPassword, newPassword)) {
+            return json({
+              success: false,
+              message: "اختار كلمة سر مختلفة عن الحالية"
+            }, 400);
+          }
+
+          await savePassword(newPassword);
+
+          return json({
+            success: true,
+            message: "تم تغيير كلمة السر بنجاح"
+          });
         }
 
         // رفع الصور إلى ImageKit
@@ -398,7 +580,7 @@ export default {
           });
         }
 
-        // إصلاح تغيير حالة الطلب
+        // تغيير حالة الطلب
         const statusMatch = path.match(
           /^\/api\/admin\/orders\/(\d+)\/status$/
         );
