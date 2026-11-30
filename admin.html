@@ -100,12 +100,12 @@ button.secondary{background:#687887}
   border:1px dashed #1769aa;
   border-radius:10px;
   padding:14px;
-  margin:10px 0;
+  line-height:1.7;
+  color:#1769aa;
 }
 .upload-status{
   font-size:14px;
-  line-height:1.7;
-  color:#1769aa;
+  margin:10px 0;
 }
 .status-area{
   background:#f4f8fc;
@@ -136,9 +136,51 @@ button.secondary{background:#687887}
     placeholder="كلمة مرور الإدارة">
   <button onclick="login()">دخول</button>
   <p id="loginMsg"></p>
+
+  <hr>
+
+  <h3>🔐 نسيت كلمة المرور؟</h3>
+  <p class="muted">
+    يمكنك استعمال مفتاح الاسترجاع الذي أضفته في Cloudflare
+    لإنشاء كلمة مرور جديدة.
+  </p>
+
+  <input id="recoveryKey" type="password"
+    placeholder="مفتاح الاسترجاع">
+
+  <input id="recoveryNewPassword" type="password"
+    placeholder="كلمة المرور الجديدة (8 أحرف على الأقل)">
+
+  <input id="recoveryConfirmPassword" type="password"
+    placeholder="تأكيد كلمة المرور الجديدة">
+
+  <button class="secondary" onclick="recoverPassword()">
+    🔑 استرجاع كلمة المرور
+  </button>
+
+  <p id="recoveryMsg" class="notice"></p>
 </section>
 
 <div id="dashboard" class="hidden">
+
+  <section>
+    <h2>🔐 تغيير كلمة مرور الإدارة</h2>
+
+    <input id="currentAdminPassword" type="password"
+      placeholder="كلمة المرور الحالية">
+
+    <input id="newAdminPassword" type="password"
+      placeholder="كلمة المرور الجديدة (8 أحرف على الأقل)">
+
+    <input id="confirmAdminPassword" type="password"
+      placeholder="تأكيد كلمة المرور الجديدة">
+
+    <button onclick="changeAdminPassword()">
+      تغيير كلمة المرور
+    </button>
+
+    <p id="passwordChangeMsg" class="notice"></p>
+  </section>
 
   <section>
     <h2 id="formTitle">➕ إضافة منتج جديد</h2>
@@ -277,6 +319,135 @@ async function login(){
     adminPassword = "";
     document.getElementById("loginMsg").textContent =
       "كلمة المرور غير صحيحة أو تعذر الاتصال.";
+  }
+}
+
+// استرجاع كلمة المرور باستعمال مفتاح Cloudflare
+async function recoverPassword(){
+  const key = document.getElementById("recoveryKey").value.trim();
+  const newPassword =
+    document.getElementById("recoveryNewPassword").value;
+  const confirmPassword =
+    document.getElementById("recoveryConfirmPassword").value;
+
+  const message = document.getElementById("recoveryMsg");
+
+  if(!key){
+    message.textContent = "المرجو إدخال مفتاح الاسترجاع.";
+    return;
+  }
+
+  if(newPassword.length < 8){
+    message.textContent =
+      "كلمة المرور الجديدة يجب أن تتكون من 8 أحرف على الأقل.";
+    return;
+  }
+
+  if(newPassword.length > 128){
+    message.textContent = "كلمة المرور طويلة جداً.";
+    return;
+  }
+
+  if(newPassword !== confirmPassword){
+    message.textContent = "كلمتا المرور غير متطابقتين.";
+    return;
+  }
+
+  message.textContent = "جاري استرجاع كلمة المرور...";
+
+  try{
+    const response = await fetch("/api/admin/recover-password",{
+      method:"POST",
+      headers:{
+        "Content-Type":"application/json",
+        "X-Recovery-Key":key
+      },
+      body:JSON.stringify({
+        new_password:newPassword
+      })
+    });
+
+    const result = await response.json();
+
+    if(!response.ok){
+      throw new Error(result.message || "تعذر استرجاع كلمة المرور.");
+    }
+
+    document.getElementById("password").value = newPassword;
+    document.getElementById("recoveryKey").value = "";
+    document.getElementById("recoveryNewPassword").value = "";
+    document.getElementById("recoveryConfirmPassword").value = "";
+
+    message.textContent =
+      "✅ تم تغيير كلمة المرور بنجاح. استعمل كلمة المرور الجديدة للدخول.";
+
+  }catch(error){
+    message.textContent = "❌ " + error.message;
+  }
+}
+
+// تغيير كلمة المرور من داخل لوحة الإدارة
+async function changeAdminPassword(){
+  const currentPassword =
+    document.getElementById("currentAdminPassword").value;
+
+  const newPassword =
+    document.getElementById("newAdminPassword").value;
+
+  const confirmPassword =
+    document.getElementById("confirmAdminPassword").value;
+
+  const message = document.getElementById("passwordChangeMsg");
+
+  if(!currentPassword){
+    message.textContent = "المرجو إدخال كلمة المرور الحالية.";
+    return;
+  }
+
+  if(newPassword.length < 8){
+    message.textContent =
+      "كلمة المرور الجديدة يجب أن تتكون من 8 أحرف على الأقل.";
+    return;
+  }
+
+  if(newPassword.length > 128){
+    message.textContent = "كلمة المرور طويلة جداً.";
+    return;
+  }
+
+  if(newPassword !== confirmPassword){
+    message.textContent = "كلمتا المرور الجديدتان غير متطابقتين.";
+    return;
+  }
+
+  if(newPassword === currentPassword){
+    message.textContent =
+      "اختار كلمة مرور جديدة مختلفة عن الحالية.";
+    return;
+  }
+
+  message.textContent = "جاري تغيير كلمة المرور...";
+
+  try{
+    await api("/api/admin/change-password",{
+      method:"POST",
+      body:JSON.stringify({
+        current_password:currentPassword,
+        new_password:newPassword
+      })
+    });
+
+    adminPassword = newPassword;
+
+    document.getElementById("currentAdminPassword").value = "";
+    document.getElementById("newAdminPassword").value = "";
+    document.getElementById("confirmAdminPassword").value = "";
+
+    message.textContent =
+      "✅ تم تغيير كلمة المرور بنجاح. استعمل الجديدة في المرات القادمة.";
+
+  }catch(error){
+    message.textContent = "❌ " + error.message;
   }
 }
 
@@ -699,5 +870,3 @@ async function loadOrders(){
 
 </body>
 </html>
-
-
