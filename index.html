@@ -487,7 +487,7 @@ function renderProducts(){
         <p class="description">${escapeHTML(product.description || "")}</p>
         <div class="price">${Number(product.price).toFixed(2)} درهم</div>
         <div class="stock ${stock <= 0 ? "out" : ""}">
-          ${stock > 0 ? "متوفر: " + stock : "غير متوفر حالياً"}
+          ${stock > 0 ? "متوفر" : "غير متوفر حالياً"}
         </div>
         <button class="add" ${stock <= 0 ? "disabled" : ""}
           onclick="addToCart(${Number(product.id)})">
