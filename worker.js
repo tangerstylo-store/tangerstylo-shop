@@ -1,4 +1,3 @@
-
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -44,6 +43,62 @@ export default {
           iterations INTEGER NOT NULL DEFAULT 210000,
           updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
+      `).run();
+
+      // إضافة عمود لتسجيل واش سبق خصم المخزون من الطلبية
+      const orderColumns = await env.DB.prepare(
+        "PRAGMA table_info(orders)"
+      ).all();
+
+      if (!orderColumns.results.some(column => column.name === "stock_deducted")) {
+        await env.DB.prepare(`
+          ALTER TABLE orders
+          ADD COLUMN stock_deducted INTEGER NOT NULL DEFAULT 0
+        `).run();
+      }
+
+      // الطلبيات القديمة التي حالتها تم التسليم لا نخصم مخزونها مرة أخرى
+      await env.DB.prepare(`
+        UPDATE orders
+        SET stock_deducted = 1
+        WHERE status = 'delivered' AND stock_deducted = 0
+      `).run();
+
+      // خصم المخزون عند تحويل الطلبية إلى تم التسليم
+      await env.DB.prepare(`
+        CREATE TRIGGER IF NOT EXISTS deduct_stock_when_order_delivered
+        AFTER UPDATE OF status ON orders
+        WHEN NEW.status = 'delivered'
+          AND OLD.status != 'delivered'
+          AND NEW.stock_deducted = 0
+        BEGIN
+          SELECT CASE
+            WHEN EXISTS (
+              SELECT 1
+              FROM json_each(NEW.items_json) AS item
+              LEFT JOIN products AS product
+                ON product.id = CAST(json_extract(item.value, '$.id') AS INTEGER)
+              WHERE product.id IS NULL
+                OR product.stock < CAST(json_extract(item.value, '$.quantity') AS INTEGER)
+            )
+            THEN RAISE(ABORT, 'INSUFFICIENT_STOCK')
+          END;
+
+          UPDATE products
+          SET stock = stock - (
+            SELECT CAST(json_extract(item.value, '$.quantity') AS INTEGER)
+            FROM json_each(NEW.items_json) AS item
+            WHERE CAST(json_extract(item.value, '$.id') AS INTEGER) = products.id
+          )
+          WHERE id IN (
+            SELECT CAST(json_extract(item.value, '$.id') AS INTEGER)
+            FROM json_each(NEW.items_json) AS item
+          );
+
+          UPDATE orders
+          SET stock_deducted = 1
+          WHERE id = NEW.id;
+        END;
       `).run();
     }
 
@@ -605,11 +660,22 @@ export default {
             }, 400);
           }
 
-          const result = await env.DB.prepare(`
-            UPDATE orders
-            SET status = ?
-            WHERE id = ?
-          `).bind(status, orderId).run();
+          let result;
+          try {
+            result = await env.DB.prepare(`
+              UPDATE orders
+              SET status = ?
+              WHERE id = ?
+            `).bind(status, orderId).run();
+          } catch (error) {
+            if (String(error.message || error).includes("INSUFFICIENT_STOCK")) {
+              return json({
+                success: false,
+                message: "لا يمكن تأكيد التسليم: المخزون غير كافٍ لأحد المنتجات. راجع الكميات أولاً."
+              }, 409);
+            }
+            throw error;
+          }
 
           if (result.meta.changes === 0) {
             return json({
